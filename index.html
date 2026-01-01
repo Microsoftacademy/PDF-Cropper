@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Ultra PDF Cropper - 8 Point Resize</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.min.js"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+
+    <style>
+        body {
+            font-family: 'Segoe UI', sans-serif;
+            background-color: #525659;
+            margin: 0;
+            height: 100vh;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+            user-select: none; /* Prevent text highlighting while dragging */
+        }
+
+        /* --- Header --- */
+        header {
+            background-color: #2b2b2b;
+            color: white;
+            padding: 10px 20px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.3);
+            z-index: 100;
+        }
+
+        .tools button {
+            background: #444; border: 1px solid #555; color: white;
+            padding: 8px 15px; border-radius: 4px; cursor: pointer;
+            margin-left: 5px; transition: 0.2s;
+        }
+        .tools button:hover { background: #666; }
+        .tools button.primary { background-color: #ef4444; border-color: #ef4444; font-weight: bold; }
+        .tools button.primary:hover { background-color: #dc2626; }
+
+        /* --- Viewer --- */
+        #viewer-container {
+            flex: 1;
+            overflow: auto;
+            display: flex;
+            justify-content: center;
+            padding: 40px;
+            background-color: #525659;
+            cursor: default;
+        }
+
+        #pdf-wrapper {
+            display: flex;
+            flex-direction: column;
+            gap: 20px;
+            transform-origin: top center;
+            transition: transform 0.1s ease-out;
+        }
+
+        .page-container {
+            position: relative;
+            box-shadow: 0 5px 15px rgba(0,0,0,0.5);
+            background: white;
+        }
+        
+        canvas { display: block; pointer-events: none; }
+
+        /* --- CROP BOX STYLING --- */
+        .crop-box {
+            position: absolute;
+            border: 2px solid #ef4444;
+            background-color: rgba(239, 68, 68, 0.1);
+            z-index: 100;
+            display: none;
+            cursor: move; /* Shows move icon when hovering inside */
+        }
+
+        /* 8 Handles (Resize Points) */
+        .resize-handle {
+            position: absolute;
+            width: 10px;
+            height: 10px;
+            background-color: white;
+            border: 1px solid #ef4444;
+            z-index: 101;
+        }
+
+        /* Positions */
+        .nw { top: -6px; left: -6px; cursor: nw-resize; }
+        .n  { top: -6px; left: 50%; transform: translateX(-50%); cursor: n-resize; }
+        .ne { top: -6px; right: -6px; cursor: ne-resize; }
+        .w  { top: 50%; left: -6px; transform: translateY(-50%); cursor: w-resize; }
+        .e  { top: 50%; right: -6px; transform: translateY(-50%); cursor: e-resize; }
+        .sw { bottom: -6px; left: -6px; cursor: sw-resize; }
+        .s  { bottom: -6px; left: 50%; transform: translateX(-50%); cursor: s-resize; }
+        .se { bottom: -6px; right: -6px; cursor: se-resize; }
+
+        /* Move Overlay (Invisible layer to catch clicks on page) */
+        .interaction-layer {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            z-index: 50;
+            cursor: crosshair; /* Shows crosshair on empty areas */
+        }
+
+        /* --- Upload Screen --- */
+        #upload-screen {
+            position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+            background: #f1f5f9; z-index: 200;
+            display: flex; flex-direction: column; justify-content: center; align-items: center;
+        }
+        .upload-card {
+            background: white; padding: 40px; border-radius: 12px;
+            box-shadow: 0 10px 25px rgba(0,0,0,0.1); text-align: center;
+            border: 2px dashed #94a3b8; cursor: pointer; min-width: 300px;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="upload-screen">
+        <div class="upload-card" onclick="document.getElementById('file-input').click()">
+            <i class="fa-solid fa-cloud-arrow-up" style="font-size: 50px; color: #ef4444; margin-bottom: 20px;"></i>
+            <h2 style="color: #333; margin:0;">Upload PDF</h2>
+            <p style="color: #64748b;">Click to browse file</p>
+        </div>
+        <input type="file" id="file-input" accept=".pdf" style="display: none;">
+    </div>
+
+    <header>
+        <div style="font-weight: bold; font-size: 18px;">
+            <i class="fa-solid fa-crop"></i> Pro Cropper
+        </div>
+        <div class="tools">
+            <span id="zoom-label" style="margin-right:10px; font-size:14px; color:#ccc;">100%</span>
+            <button onclick="adjustZoom(-0.1)"><i class="fa-solid fa-magnifying-glass-minus"></i></button>
+            <button onclick="adjustZoom(0.1)"><i class="fa-solid fa-magnifying-glass-plus"></i></button>
+            <button onclick="resetApp()"><i class="fa-solid fa-rotate-right"></i> Reset</button>
+            <button class="primary" id="download-btn"><i class="fa-solid fa-download"></i> Download</button>
+        </div>
+    </header>
+
+    <div id="viewer-container">
+        <div id="pdf-wrapper"></div>
+    </div>
+
+    <script>
+        pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.worker.min.js';
+
+        let pdfDoc = null;
+        let currentScale = 1.0;
+        
+        // Interaction State
+        let activePageContainer = null;
+        let cropBox = null;
+        let state = {
+            action: null, // 'create', 'move', 'resize'
+            startX: 0, startY: 0,
+            startLeft: 0, startTop: 0,
+            startWidth: 0, startHeight: 0,
+            resizeDir: null // 'nw', 'se', etc.
+        };
+
+        const fileInput = document.getElementById('file-input');
+        const pdfWrapper = document.getElementById('pdf-wrapper');
+        const uploadScreen = document.getElementById('upload-screen');
+
+        // --- File Upload ---
+        fileInput.addEventListener('change', async (e) => {
+            const file = e.target.files[0];
+            if (!file) return;
+            const data = await file.arrayBuffer();
+            pdfDoc = await pdfjsLib.getDocument(data).promise;
+            uploadScreen.style.display = 'none';
+            renderPages();
+        });
+
+        // --- Rendering ---
+        async function renderPages() {
+            pdfWrapper.innerHTML = '';
+            const renderQuality = 2.0;
+
+            for (let i = 1; i <= pdfDoc.numPages; i++) {
+                const page = await pdfDoc.getPage(i);
+                const viewport = page.getViewport({ scale: renderQuality });
+
+                // Container
+                const pageDiv = document.createElement('div');
+                pageDiv.className = 'page-container';
+                pageDiv.style.width = (viewport.width / renderQuality) + 'px';
+                pageDiv.style.height = (viewport.height / renderQuality) + 'px';
+                pageDiv.dataset.pageNum = i;
+
+                // Canvas
+                const canvas = document.createElement('canvas');
+                canvas.width = viewport.width;
+                canvas.height = viewport.height;
+                canvas.style.width = '100%';
+                canvas.style.height = '100%';
+                const ctx = canvas.getContext('2d');
+                await page.render({ canvasContext: ctx, viewport: viewport }).promise;
+
+                // Interaction Layer (Catches clicks on empty space)
+                const layer = document.createElement('div');
+                layer.className = 'interaction-layer';
+                
+                // Events
+                layer.addEventListener('mousedown', (e) => startCreation(e, pageDiv));
+                
+                pageDiv.appendChild(canvas);
+                pageDiv.appendChild(layer);
+                pdfWrapper.appendChild(pageDiv);
+            }
+        }
+
+        // --- Interaction Logic ---
+
+        function createCropBoxHTML() {
+            const box = document.createElement('div');
+            box.className = 'crop-box';
+            
+            // Add 8 Handles
+            const directions = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
+            directions.forEach(dir => {
+                const h = document.createElement('div');
+                h.className = `resize-handle ${dir}`;
+                h.dataset.dir = dir;
+                box.appendChild(h);
+            });
+
+            // Move Event
+            box.addEventListener('mousedown', (e) => {
+                if(e.target.classList.contains('resize-handle')) {
+                    startResize(e, box, e.target.dataset.dir);
+                } else {
+                    startMove(e, box);
+                }
+            });
+
+            return box;
+        }
+
+        // 1. Create New Box
+        function startCreation(e, pageContainer) {
+            if(e.button !== 0) return; // Left click only
+
+            // Remove existing box from any page
+            if(cropBox) cropBox.remove();
+
+            activePageContainer = pageContainer;
+            cropBox = createCropBoxHTML();
+            pageContainer.appendChild(cropBox);
+
+            const rect = pageContainer.getBoundingClientRect();
+            const x = (e.clientX - rect.left) / currentScale;
+            const y = (e.clientY - rect.top) / currentScale;
+
+            state.action = 'create';
+            state.startX = x;
+            state.startY = y;
+
+            cropBox.style.left = x + 'px';
+            cropBox.style.top = y + 'px';
+            cropBox.style.width = '0px';
+            cropBox.style.height = '0px';
+            cropBox.style.display = 'block';
+
+            document.addEventListener('mousemove', onMouseMove);
+            document.addEventListener('mouseup', onMouseUp);
+            e.stopPropagation();
+        }
+
+        // 2. Move Box
+        function startMove(e, box) {
+            if(e.button !== 0) return;
+            state.action = 'move';
+            state.startX = e.clientX;
+            state.startY = e.clientY;
+            state.startLeft = parseFloat(box.style.left);
+            state.startTop = parseFloat(box.style.top);
+            
+            document.addEventListener('mousemove', onMouseMove);
+            document.addEventListener('mouseup', onMouseUp);
+            e.stopPropagation(); // Stop bubbling to layer
+        }
+
+        // 3. Resize Box
+        function startResize(e, box, dir) {
+            if(e.button !== 0) return;
+            state.action = 'resize';
+            state.resizeDir = dir;
+            state.startX = e.clientX;
+            state.startY = e.clientY;
+            state.startWidth = parseFloat(box.style.width);
+            state.startHeight = parseFloat(box.style.height);
+            state.startLeft = parseFloat(box.style.left);
+            state.startTop = parseFloat(box.style.top);
+
+            document.addEventListener('mousemove', onMouseMove);
+            document.addEventListener('mouseup', onMouseUp);
+            e.stopPropagation();
+        }
+
+        function onMouseMove(e) {
+            if (!state.action) return;
+
+            if (state.action === 'create') {
+                const rect = activePageContainer.getBoundingClientRect();
+                const currentX = (e.clientX - rect.left) / currentScale;
+                const currentY = (e.clientY - rect.top) / currentScale;
+
+                const width = currentX - state.startX;
+                const height = currentY - state.startY;
+
+                cropBox.style.width = Math.abs(width) + 'px';
+                cropBox.style.height = Math.abs(height) + 'px';
+                cropBox.style.left = (width < 0 ? currentX : state.startX) + 'px';
+                cropBox.style.top = (height < 0 ? currentY : state.startY) + 'px';
+            } 
+            
+            else if (state.action === 'move') {
+                const dx = (e.clientX - state.startX) / currentScale;
+                const dy = (e.clientY - state.startY) / currentScale;
+                cropBox.style.left = (state.startLeft + dx) + 'px';
+                cropBox.style.top = (state.startTop + dy) + 'px';
+            } 
+            
+            else if (state.action === 'resize') {
+                const dx = (e.clientX - state.startX) / currentScale;
+                const dy = (e.clientY - state.startY) / currentScale;
+                const dir = state.resizeDir;
+
+                let newW = state.startWidth;
+                let newH = state.startHeight;
+                let newL = state.startLeft;
+                let newT = state.startTop;
+
+                if (dir.includes('e')) newW = state.startWidth + dx;
+                if (dir.includes('s')) newH = state.startHeight + dy;
+                if (dir.includes('w')) { newW = state.startWidth - dx; newL = state.startLeft + dx; }
+                if (dir.includes('n')) { newH = state.startHeight - dy; newT = state.startTop + dy; }
+
+                if (newW > 0) {
+                    cropBox.style.width = newW + 'px';
+                    if (dir.includes('w')) cropBox.style.left = newL + 'px';
+                }
+                if (newH > 0) {
+                    cropBox.style.height = newH + 'px';
+                    if (dir.includes('n')) cropBox.style.top = newT + 'px';
+                }
+            }
+        }
+
+        function onMouseUp() {
+            document.removeEventListener('mousemove', onMouseMove);
+            document.removeEventListener('mouseup', onMouseUp);
+            state.action = null;
+        }
+
+        // --- Zoom ---
+        function adjustZoom(delta) {
+            currentScale += delta;
+            if (currentScale < 0.2) currentScale = 0.2;
+            if (currentScale > 3.0) currentScale = 3.0;
+            pdfWrapper.style.transform = `scale(${currentScale})`;
+            document.getElementById('zoom-label').innerText = Math.round(currentScale * 100) + '%';
+        }
+
+        // Ctrl + Scroll Zoom
+        window.addEventListener('wheel', (e) => {
+            if (e.ctrlKey) {
+                e.preventDefault();
+                adjustZoom(e.deltaY > 0 ? -0.1 : 0.1);
+            }
+        }, { passive: false });
+
+        // --- Download ---
+        document.getElementById('download-btn').addEventListener('click', () => {
+            if(!cropBox || cropBox.offsetWidth === 0) return alert("Select area first");
+
+            const canvas = activePageContainer.querySelector('canvas');
+            const ratio = canvas.width / parseFloat(activePageContainer.style.width);
+
+            const cropX = parseFloat(cropBox.style.left) * ratio;
+            const cropY = parseFloat(cropBox.style.top) * ratio;
+            const cropW = parseFloat(cropBox.style.width) * ratio;
+            const cropH = parseFloat(cropBox.style.height) * ratio;
+
+            const tempC = document.createElement('canvas');
+            tempC.width = cropW;
+            tempC.height = cropH;
+            const tCtx = tempC.getContext('2d');
+
+            tCtx.drawImage(canvas, cropX, cropY, cropW, cropH, 0, 0, cropW, cropH);
+            
+            const link = document.createElement('a');
+            link.download = 'cropped-img.png';
+            link.href = tempC.toDataURL();
+            link.click();
+        });
+
+        function resetApp() {
+            pdfWrapper.innerHTML = '';
+            fileInput.value = '';
+            uploadScreen.style.display = 'flex';
+            currentScale = 1.0;
+            adjustZoom(0);
+        }
+    </script>
+</body>
+</html>
